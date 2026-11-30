@@ -19,8 +19,9 @@ log = logging.getLogger("fb-leads")
 SMTP_TIMEOUT = 20      # seconds
 
 
-def send_email(cfg, subject, body):
-    """Send a plain-text email using credentials.json 'alert_email'. Returns (ok, error)."""
+def send_email(cfg, subject, body, html=None):
+    """Send an email using credentials.json 'alert_email': plain text, plus an HTML version
+    when html is given. Returns (ok, error)."""
     a = cfg.get("alert_email")
     if not a:
         return False, "alert_email is not configured in credentials.json"
@@ -36,6 +37,8 @@ def send_email(cfg, subject, body):
     msg["Date"] = formatdate(localtime=True)
     msg["Message-ID"] = make_msgid(domain=sender.rpartition("@")[2] or None)
     msg.set_content(body)
+    if html:
+        msg.add_alternative(html, subtype="html")
     try:
         ctx = ssl.create_default_context()
         if security == "ssl":

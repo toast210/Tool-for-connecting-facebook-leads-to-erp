@@ -15,9 +15,10 @@ import os
 
 from flask import Flask
 
-from leadsvc.config import DATABASE_PATH, PORT, get_config
+from leadsvc.cities import init_city_db
+from leadsvc.config import CITY_DATABASE_PATH, DATABASE_PATH, PORT, get_config
 from leadsvc.db import init_db
-from leadsvc.routes import admin, facebook, website
+from leadsvc.routes import admin, city_links, facebook, website
 from leadsvc.worker import start_workers
 
 # Re-exported so `import webhook` keeps working for the tests and any existing scripts.
@@ -29,7 +30,7 @@ from leadsvc.mapping import build_payload, payload_settings
 from leadsvc.security import redact
 from leadsvc.worker import process_lead, run_once
 
-__all__ = ["app", "get_config", "init_db", "start_workers",
+__all__ = ["app", "get_config", "init_db", "init_city_db", "start_workers",
            "build_alert_email", "send_alert", "send_email",
            "_load_config_file", "validate_alert_email_cfg", "validate_payload_cfg", "validate_website_cfg",
            "db", "LeadError", "build_payload", "payload_settings", "redact", "process_lead", "run_once"]
@@ -43,6 +44,7 @@ app.config["MAX_CONTENT_LENGTH"] = 1_000_000   # webhooks are tiny; reject anyth
 app.register_blueprint(facebook.bp)
 app.register_blueprint(website.bp)
 app.register_blueprint(admin.bp)
+app.register_blueprint(city_links.bp)
 
 
 # ---------------------------------------------------------------- startup
@@ -52,7 +54,8 @@ except RuntimeError as _e:
     log.critical("Invalid configuration: %s", _e)
     raise
 init_db()
-log.info("Database ready at %s", DATABASE_PATH)
+init_city_db()
+log.info("Database ready at %s (city cache: %s)", DATABASE_PATH, CITY_DATABASE_PATH)
 if os.environ.get("DISABLE_WORKER") != "1":
     start_workers()
 

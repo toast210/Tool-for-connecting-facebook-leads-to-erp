@@ -6,6 +6,7 @@ from datetime import timedelta
 
 from flask import Blueprint, jsonify, request
 
+from .. import cities, city_report
 from ..alerts import send_email
 from ..config import HEARTBEAT_ALIVE_SECONDS, WEBSITE_PAGE_ID, get_config, website_keys
 from ..db import db, iso, now_dt, now_iso, parse_iso
@@ -146,3 +147,72 @@ def admin_requeue():
         except Exception:
             conn.execute("ROLLBACK"); raise
     return jsonify({"requeued": len(requeued), "skipped_over_max_requeues": skipped, "leadgen_ids": requeued})
+
+
+# ---------------------------------------------------------------- city lookup cache
+@bp.get("/admin/cities")
+@admin_required
+def admin_cities():
+    result = request.args.get("result") or None
+    if result and result not in cities.RESULTS:
+        return jsonify({"error": f"result must be one of {list(cities.RESULTS)}"}), 400
+    try:
+        limit = max(1, min(500, int(request.args.get("limit", 50))))
+        offset = max(0, int(request.args.get("offset", 0)))
+    except ValueError:
+        return jsonify({"error": "limit/offset must be integers"}), 400
+    return jsonify(cities.list_aliases(result, limit, offset))
+
+
+@bp.post("/admin/cities")
+@admin_required
+def admin_set_city():
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"error": "send a JSON object"}), 400
+    fields = {k: body.get(k, "") for k in ("alias", "city", "state", "country")}
+    if not all(isinstance(v, str) for v in fields.values()):
+        return jsonify({"error": "alias, city, state and country must be strings"}), 400
+    fields = {k: v.strip() for k, v in fields.items()}
+    if not fields["alias"] or not fields["city"]:
+        return jsonify({"error": "'alias' (what leads type) and 'city' are required"}), 400
+    row = cities.set_manual(fields["alias"], fields["city"], fields["state"], fields["country"])
+    if row is None:
+        return jsonify({"error": f"'alias' must have at least {cities.MIN_KEY_LENGTH} letters"}), 400
+    return jsonify(row)
+
+
+@bp.post("/admin/cities/ignore")
+@admin_required
+def admin_ignore_city():
+    body = request.get_json(silent=True)
+    alias = body.get("alias") if isinstance(body, dict) else None
+    if not isinstance(alias, str) or not alias.strip():
+        return jsonify({"error": "send {\"alias\": \"<what leads type>\"}"}), 400
+    row = cities.ignore(alias)
+    if row is None:
+        return jsonify({"error": f"'alias' must have at least {cities.MIN_KEY_LENGTH} letters"}), 400
+    return jsonify(row)
+
+
+@bp.post("/admin/cities/report")
+@admin_required
+def admin_city_report():
+    body = request.get_json(silent=True)
+    body = body if isinstance(body, dict) else {}
+    dry_run = body.get("dry_run", True)
+    if not isinstance(dry_run, bool):
+        return jsonify({"error": "dry_run must be true or false"}), 400
+    try:
+        out = city_report.send_report_now(get_config(), dry_run=dry_run)
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 400
+    return jsonify(out), (200 if dry_run or out.get("sent") or out.get("error") == "nothing to report" else 502)
+
+
+@bp.delete("/admin/cities/<path:alias>")
+@admin_required
+def admin_forget_city(alias):
+    if not cities.forget(alias):
+        return jsonify({"error": "not found"}), 404
+    return jsonify({"deleted": cities.city_key(alias)})

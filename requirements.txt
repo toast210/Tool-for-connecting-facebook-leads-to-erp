@@ -1,4 +1,5 @@
 flask
 requests
+tzdata          # time zones for the daily city report (needed on Windows)
 gunicorn        # Linux/macOS production server
 waitress        # Windows production server

@@ -10,6 +10,8 @@ from contextlib import closing
 from datetime import timedelta
 
 from .alerts import send_alert
+from .cities import enrich_payload
+from .city_report import maybe_send_report
 from .config import (BACKOFF_BASE_SECONDS, BATCH_SIZE, DEAD_RETENTION_DAYS, DONE_RETENTION_DAYS,
                      MAINTENANCE_EVERY_SECONDS, MAX_RETRIES, STALE_PROCESSING_SECONDS, WEBSITE_PAGE_ID,
                      WORKER_IDLE_SECONDS, get_config, source_info)
@@ -68,7 +70,10 @@ def process_lead(row):
                 payload = build_payload(row, graph, cfg)
             else:
                 payload = json.loads(row["payload"])
-            missing = [f for f in (cfg.get("payload") or {}).get("required_fields", [])
+            # correct the city, add state/country (cached; never raises, never blocks the lead)
+            # count=True only on the lead's first attempt ever, so 'hits' counts leads, not retries
+            enrich_payload(payload, cfg, lid, count=(row["attempts"] == 0 and row["requeues"] == 0))
+            missing =[f for f in (cfg.get("payload") or {}).get("required_fields", [])
                        if not str(payload.get(f, "")).strip()]
             if missing:
                 raise LeadError("map", "permanent", f"Required field(s) empty after mapping: {', '.join(missing)}")
@@ -141,6 +146,10 @@ def maintenance():
         conn.execute("DELETE FROM leads WHERE (status='done' AND done_at<?) OR (status='dead' AND dead_at<?)",
                      (done_cut, dead_cut))
         conn.execute("DELETE FROM workers WHERE last_seen<?", (iso(now - timedelta(hours=1)),))
+    try:        # daily unmatched-cities email: decides and claims here, sends in its own thread
+        maybe_send_report()
+    except Exception as e:
+        log.warning("city report check failed: %s", redact(repr(e), 300))
 
 
 def run_once():

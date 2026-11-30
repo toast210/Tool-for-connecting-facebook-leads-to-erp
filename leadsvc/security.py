@@ -13,6 +13,7 @@ from .config import get_config, website_keys
 _REDACT_PATTERNS = [
     (re.compile(r"(access_token=)[^&\s\"']+", re.I), r"\1[REDACTED]"),
     (re.compile(r"(appsecret_proof=)[^&\s\"']+", re.I), r"\1[REDACTED]"),
+    (re.compile(r"([?&]username=)[^&\s\"']+", re.I), r"\1[REDACTED]"),
     (re.compile(r"(\"access_token\"\s*:\s*\")[^\"]+", re.I), r"\1[REDACTED]"),
     (re.compile(r"((?:token|bearer)\s+)[A-Za-z0-9_\-.:]{8,}", re.I), r"\1[REDACTED]"),
 ]
@@ -31,6 +32,8 @@ def _known_secrets():
     vals += list((erp.get("extra_headers") or {}).values())
     vals.append((cfg.get("alert_email") or {}).get("password"))
     vals += website_keys(cfg)
+    vals.append((cfg.get("city_lookup") or {}).get("geonames_username"))
+    vals.append((cfg.get("city_lookup") or {}).get("link_secret"))
     return [v for v in vals if isinstance(v, str) and len(v) >= 6]
 
 

@@ -23,6 +23,7 @@ A small, reliable service (`webhook.py` and the `leadsvc` package) that receives
 15. [Testing](#15-testing)
 16. [Limits and known gaps](#16-limits-and-known-gaps)
 17. [Website form leads](#17-website-form-leads)
+18. [City, state and country lookup](#18-city-state-and-country-lookup)
 
 ---
 
@@ -45,7 +46,8 @@ A small, reliable service (`webhook.py` and the `leadsvc` package) that receives
  │    1. claim a due lead (pending → processing)              │
  │    2. fetch:  Graph API (page token + appsecret_proof);    │
  │               skipped for website leads                    │
- │    3. map:    build the flat payload (section 5)           │
+ │    3. map:    build the flat payload (section 5), then     │
+ │               fix City + add State/Country (section 18)    │
  │    4. push:   POST to erpnext.lead_url                     │
  │    5. done │ retry later │ dead (+ alert email)            │
  │                                                            │
@@ -74,11 +76,14 @@ leadsvc/
   graph.py              fetch stage: Graph API call and Graph error classes
   mapping.py            map stage: building the payload (section 5)
   erpnext.py            push stage: duplicate check, POST, ERPNext error classes
+  cities.py             city lookup: strict GeoNames matching, cities.db cache (section 18)
+  city_report.py        daily unmatched-cities email, signed links, its schedule
   alerts.py             dead-lead emails (section 8)
   worker.py             claim → fetch → map → push, retries, dead leads, maintenance
   routes/facebook.py    GET/POST /webhook/facebook-leads
   routes/website.py     POST /webhook/website-leads (section 17)
   routes/admin.py       /health and /admin/* (section 9)
+  routes/city_links.py  GET/POST /webhook/city-link: one-click links from the daily email
 ```
 
 Dependencies only point down the list (`config` first, `routes` last), so there are no import cycles. `webhook.py` re-exports the functions the test scripts use, so `import webhook` keeps working.
@@ -172,6 +177,7 @@ Full example:
 | `payload` | see section 5 | Field-mapping options. |
 | `alert_email` | none (no alerts) | SMTP settings for dead-lead emails (section 8). |
 | `website` | none (endpoint off) | Turns on `POST /webhook/website-leads`: `api_key` (or `api_keys`), optional `source`, `name` and a website-only `field_mapping` (section 17). |
+| `city_lookup` | none (lookup off) | Corrects `City` and adds `State` and `Country` using GeoNames, and optionally emails unmatched cities daily: `geonames_username` and options (section 18). |
 | `worker_threads` | `1` | Worker threads, 1 to 8. Read at startup only. |
 | `max_requeues` | `5` | A dead lead is not requeued again after this many requeues. |
 | `clear_payload_on_done` | `false` | Erase the stored Graph data and payload once a lead succeeds. |
@@ -186,6 +192,7 @@ Default `graph_lead_fields`: `id, created_time, ad_id, ad_name, adset_id, adset_
 | `DATABASE_PATH` | `leads.db` | SQLite file. |
 | `PORT` | `3000` | Port for `python webhook.py` only. |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, ... |
+| `CITY_DATABASE_PATH` | `cities.db` next to `DATABASE_PATH` | SQLite file for the city lookup cache (section 18). |
 | `DISABLE_WORKER` | unset | `1` = do not start worker threads (used by the tests). |
 
 ### Live reload
@@ -248,6 +255,7 @@ How it is built, in order:
 5. **Disclaimer checkboxes** as `Disclaimer <Key>`.
 6. Remaining metadata: `Ad ID`, `Adset ID`, `Campaign ID`, `Form ID`, `Created Time`, `Platform`, `Is Organic`, `Page ID`, `Lead Source`. If Graph does not return `ad_id`, `adset_id`, `form_id` or `created_time`, the values from the webhook notification are used. `Created Time` is passed through as Facebook sends it (`2026-10-30T10:00:00+0000`).
 7. `static_fields`, then the lead ID under `erpnext.leadgen_id_field` (`leadgen_id`).
+8. If `city_lookup` is on: `City` is corrected and `State` and `Country` are added (section 18). This runs before the `required_fields` check, so `State` can be required.
 
 ### `payload` options
 
@@ -508,6 +516,10 @@ Add `"refetch": true` to discard the stored Graph data so the lead is fetched fr
 { "requeued": 1, "skipped_over_max_requeues": [], "leadgen_ids": ["1234567890123"] }
 ```
 
+**`GET /admin/cities`**, **`POST /admin/cities`**, **`POST /admin/cities/ignore`**, **`DELETE /admin/cities/<alias>`**, **`POST /admin/cities/report`**: view, pin, ignore and forget city lookup answers, and preview or send the daily city email (section 18).
+
+The public **`GET`/`POST /webhook/city-link`** pages serve the one-click links in that email (section 18).
+
 ---
 
 ## 10. Database
@@ -519,6 +531,8 @@ SQLite in WAL mode (`busy_timeout` 30 s), one connection per operation. Created 
 | `leads` | One row per lead: `leadgen_id` (unique), `page_id`, `form_id`, `status`, `attempts`, `requeues`, `next_attempt_at`, `locked_at`, `last_error`, `last_error_class`, `last_error_stage`, `payload` (JSON sent to ERPNext), `graph_data` (raw Graph JSON; for website leads, the submitted form fields), `webhook_data` (the notification's `value`; for website leads, `form_id`, `created_time` and the sender's `ip`), `created_at`, `updated_at`, `done_at`, `dead_at`. |
 | `lead_attempts` | Every attempt: `leadgen_id`, `attempt_no`, `stage`, `ok`, `error_class`, `http_status`, `response_body` (≤ 2 KB, redacted), `error`, `created_at`. |
 | `workers` | Worker heartbeats for `/admin/stats`. |
+
+The city lookup keeps its own file, `cities.db` (`CITY_DATABASE_PATH`), with the tables `city_aliases` (one row per spelling) and `city_meta` (daily email state). It holds city spellings only, never lead data, and is never purged (section 18).
 
 All timestamps are UTC, format `YYYY-MM-DDTHH:MM:SSZ`.
 
@@ -590,7 +604,8 @@ server {
     server_name leads.example.com;
     # ssl_certificate / ssl_certificate_key ...
 
-    location /webhook/ { proxy_pass http://127.0.0.1:3000; proxy_set_header Host $host; }
+    location /webhook/ { proxy_pass http://127.0.0.1:3000; proxy_set_header Host $host;
+                         proxy_set_header X-Real-IP $remote_addr; }
     location /health   { proxy_pass http://127.0.0.1:3000; }
     location /admin/ {
         allow 203.0.113.10;   # your ERPNext server / office IP
@@ -616,7 +631,7 @@ On restart nothing is lost: leads are in SQLite and any `processing` row is rese
 | Website endpoint | `X-Website-Key` compared in constant time against each configured key; send it from the website's **server** only, never from browser JavaScript. Keys rotate by listing old and new in `api_keys`. |
 | Requeue abuse | A filter is required, `all` must be explicit, `max_requeues` caps loops. |
 | Secrets | `credentials.json` is git-ignored; keep it readable only by the service user. |
-| Redaction | Page tokens, app secret, admin key, verify token, ERPNext key/secret/extra headers, website API keys and the SMTP password are stripped from logs, stored errors and alert emails, as are `access_token=`, `appsecret_proof=` and `token ...` patterns. |
+| Redaction | Page tokens, app secret, admin key, verify token, ERPNext key/secret/extra headers, website API keys, the GeoNames username, the city `link_secret` and the SMTP password are stripped from logs, stored errors and alert emails, as are `access_token=`, `appsecret_proof=` and `token ...` patterns. |
 | Personal data | Stored in the database and included in alert emails (name/phone/email). Restrict the database file and the alert mailbox; use `clear_payload_on_done` and the retention purge. |
 | ERPNext account | Use a dedicated API user that can only create (and read) Leads. |
 
@@ -654,11 +669,20 @@ python smoke_test.py      # core behaviour; exits 1 if any check fails
 pip install aiosmtpd
 python email_test.py      # alert emails against a local SMTP server; exits 1 on failure
 python website_test.py    # the website endpoint; exits 1 on failure
+python city_test.py       # the city lookup against a mock GeoNames; exits 1 on failure
 ```
 
-All three run entirely locally with mock Graph and ERPNext servers and a temporary database; they do not touch `credentials.json` or `leads.db`.
+All four run entirely locally with mock Graph, ERPNext and GeoNames servers and temporary databases; they do not touch `credentials.json`, `leads.db` or `cities.db`, and use no GeoNames credits.
 
 `smoke_test.py` covers: handshake, signature rejection, queueing and duplicate webhooks, unknown Pages, payload mapping and normalisation, custom mapping options, errors hidden in 200 responses, duplicate responses, transient/token retries, death after the 6th failure, the admin API, requeue (with and without refetch), `required_fields`, config validation, and that tokens are not stored.
+
+`city_test.py` covers:
+- **Matching:** strict matching for every case in section 18 (`chd`, `Bombay`, `Punjab`, `Delhi Road, Meerut`, `ldh` never becoming Lodha, Aurangabad ambiguous), no fuzzy or `name=` request ever sent, suggestions, ignored spellings.
+- **Counting and failures:** `hits` counted once per lead (not per retry); GeoNames over its limit or down (lead sent as typed, nothing cached, username not logged).
+- **Daily email schedule:** not before 17:00, exactly once even with two threads, nothing on a quiet day, SMTP failure retried after 15 minutes, background sending.
+- **Daily email content:** subject, sections, links per item, `<script>` escaped.
+- **Links:** GET changes nothing; POST map, other city and ignore; stale, tampered and expired tokens; rate limit; headers.
+- **Admin and storage:** `ignore` and `report` endpoints, no lead data in `cities.db`, migration of an old `cities.db`, and config validation.
 
 `email_test.py` covers: the test-alert endpoint, one email per dead lead (and none for retries), email contents, secret redaction, wrong password, unreachable SMTP server, missing `alert_email`, config validation and multiple recipients.
 
@@ -695,6 +719,9 @@ Not handled today:
 - Website lead ids are `web-<submission_id>`, without the form name. If two forms number their submissions separately, or the website's numbering restarts, a new lead with an id already in the database (done leads are kept 30 days) is answered `"duplicate": true` and not delivered. Send ids that are unique across all forms, such as UUIDs. A form field named `id`, `lead_id` or `submission_id` is used as the id, not sent as an answer.
 - `erpnext.duplicate_check` without `duplicate_check_url` sends its lookup to `lead_url`. If that is a method that creates Leads, every lookup creates an empty Lead.
 - Alert emails for website leads use the same `subject_prefix` (`[FB Leads]` by default).
+- City lookup answers are cached for good. A city GeoNames once got wrong stays wrong until you fix or delete it through `/admin/cities` or an email link. Changing `min_population` or `country` does not redo cached answers.
+- City matching is strict: typos and short forms GeoNames does not list stay as typed until someone maps them (the daily email lists them).
+- The email-link rate limit is kept in memory: it resets on restart and is per process.
 
 ---
 
@@ -848,3 +875,124 @@ curl -s -X POST https://<your-domain>/webhook/website-leads \
 ```
 
 Keep the key in the website's server settings or environment (`LEADS_WEBSITE_KEY` above), not in its code repository.
+
+---
+
+## 18. City, state and country lookup
+
+Optional. When it is on, the city a lead typed is looked up in [GeoNames](https://www.geonames.org/) before the lead goes to ERPNext. If it matches a known place exactly, the city is corrected (`Bombay` → `Mumbai`, `chd` → `Chandigarh` when GeoNames knows that short form) and `State` and `Country` are added. It works the same for Facebook and website leads. Spellings that do not match are sent as typed and listed in a daily email with one-click links to map or ignore them.
+
+### Turn it on
+
+1. Create a free account at geonames.org, open your account page and click **enable free web services**. Until you do, every lookup fails (leads still go through, as typed).
+2. Add to `credentials.json` (the file reloads by itself):
+
+```json
+"city_lookup": {
+  "geonames_username": "<your GeoNames username>",
+  "state_names": { "National Capital Territory of Delhi": "Delhi" },
+  "daily_report": true,
+  "public_base_url": "https://<your-domain>"
+}
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `geonames_username` | — (required) | Your GeoNames account name. Removed from logs and stored errors. |
+| `country` | `IN` | 2-letter country code the search is limited to; `""` searches worldwide. |
+| `min_population` | `5000` | Only places at least this big are compared when deciding whether a city is ambiguous. |
+| `timeout` | `5` | Seconds to wait for GeoNames (1–30). |
+| `city_field`, `state_field`, `country_field` | `City`, `State`, `Country` | Payload keys that are read and written. |
+| `state_names` | `{}` | Renames a GeoNames state to the name ERPNext should get. |
+| `daily_report` | `false` | Send the daily unmatched-cities email. Needs `alert_email` and `public_base_url`. |
+| `daily_report_time` | `17:00` | Local time (24-hour) from which the day's email is sent. |
+| `timezone` | `Asia/Kolkata` | Time zone for `daily_report_time` and the dates in the email. |
+| `public_base_url` | none | `https://` address of this service, used to build the links in the email. |
+| `link_expiry_days` | `7` | Days the email links work (1–30). |
+| `link_secret` | derived from `admin_api_key` | Key that signs the links (at least 32 characters). Without it, changing `admin_api_key` makes all old links invalid. |
+| `base_url` | `https://secure.geonames.org` | Only change for testing against a mock server. |
+
+`fuzzy` is no longer used: fuzzy matching was removed. If it is still in the file, a warning is logged and the setting is ignored.
+
+The city is read from the payload after mapping (section 5). A form question named `city` arrives as `City` without any mapping; map other names with `field_mapping`, e.g. `"City": ["city", "town", "your_city"]`.
+
+### Matching (strict)
+
+The text is cleaned first: case, digits (e.g. a pincode), punctuation and the words `city`, `dist`, `distt`, `district`, `tehsil` and `teh` are ignored, so `Ludhiana City, 141001` and `LUDHIANA` are the same spelling. Text shorter than 3 letters is not looked up.
+
+A new spelling is then searched in GeoNames by exact name, and if that finds nothing, by GeoNames' full-text search (which finds alternate names such as `Bombay` or short forms). **A place is used only if the cleaned text is exactly one of its names or alternate names.** GeoNames' top result is never accepted on its own, and there is no fuzzy matching, so `ldh` is never turned into a similar-looking town such as `Lodha`. Typos and unknown short forms stay as typed until someone maps them (below). Names are compared and sent without accents: GeoNames spells many places with them (`Patiāla`, `Aurangābād`), and ERPNext gets the plain spelling (`Patiala`).
+
+| Result | When | `City` | `State` | `Country` |
+|---|---|---|---|---|
+| **resolved** | All exactly matching places are in one state | Corrected name | Added (after `state_names`) | Added |
+| **ambiguous** | Matching places with ≥ `min_population` people are in 2 or more states (e.g. Aurangabad: Maharashtra and Bihar) | Corrected name | **Not added** (a `State` from the form is kept) | Added |
+| **not found** | No exact match | As typed | Not added | Not added |
+| **ignored** | Set by hand: never map this spelling | As typed | Not added | Not added |
+
+Villages below `min_population` do not count: Ludhiana stays Punjab even though a small village of that name exists elsewhere. If only small places match, those are compared instead.
+
+For **not found**, the biggest place the two searches returned is kept as a **suggestion** for the daily email (for example `Delhi Road, Meerut` → Delhi). Making the suggestion costs no extra GeoNames calls. For **ambiguous**, the biggest candidate is the suggestion.
+
+### The cache (`cities.db`)
+
+Each cleaned spelling is looked up **once**. The answer is stored in `cities.db` and reused for every later lead, so GeoNames' free limits (1,000 credits an hour, 10,000 a day) only matter for new spellings. A new spelling uses 1 or 2 searches.
+
+`cities.db` holds **city spellings only**: the answer, the suggestion, how many leads used the spelling (`hits`, counted once per lead, not per retry), when it was first and last seen, and when it was first emailed. It never holds lead names, IDs, contact details or sources.
+
+**City lookup never holds up a lead.** If GeoNames is unreachable, slow, over its limit, or rejects the account, the lead is sent with the city as typed. A warning is logged and nothing is cached, so the next lead with that city tries again.
+
+**Mappings apply to future leads only.** A new mapping is used by leads processed after it is saved, including pending leads and dead leads you requeue. Leads already delivered (`done`) are never changed or sent again.
+
+### Daily email
+
+With `daily_report` on, one email a day goes to `alert_email.to` at `daily_report_time` (or at the first check after it, if the service was down then). It lists:
+
+- **New:** spellings that were not found or were ambiguous and have not been emailed before, most frequent first (at most 100). Each shows what was typed, how many leads used it, when it was first and last seen, and the suggestion. Each has the links **Map to <suggestion>** (only when there is a suggestion), **Map to another city** and **Ignore**.
+- **Still waiting:** spellings emailed before, still unmapped, seen in the last 30 days (at most 50).
+
+No email is sent on a day without new items. If sending fails, the service tries again every 15 minutes until the end of that day; items not sent that day appear as new the next day. The email is sent in a background thread, so lead processing never waits for the mail server. Only one email is sent per day, even with several worker threads.
+
+### One-click links
+
+The links open `https://<your-domain>/webhook/city-link?t=...`. They work from any device: no office IP or admin key is needed, because each link carries a signed token.
+
+- **Opening a link changes nothing.** It shows a confirmation page (or, for "Map to another city", a form for city, state and country). The change is applied only when you press **Confirm** or **Save**. This matters because email security scanners open links by themselves.
+- Links expire after `link_expiry_days` (410 page). A changed or damaged link is refused (400 page).
+- **Links go stale.** Once a spelling is mapped, ignored or forgotten, every older link for it shows "This link is out of date" (409 page) and does nothing. Pressing the same link again after it worked shows "Already done".
+- Pages send `Cache-Control: no-store`, `X-Robots-Tag: noindex`, `Referrer-Policy: no-referrer` and a strict `Content-Security-Policy`. They are limited to 30 requests a minute per client IP. Behind nginx, add `proxy_set_header X-Real-IP $remote_addr;` to the `/webhook/` location so each visitor is counted separately.
+- No nginx change is needed otherwise: the links are under `/webhook/`, which is already forwarded.
+
+### Admin API
+
+```bash
+# list what has been looked up, most frequent first (filter: result=resolved|ambiguous|not_found|ignored)
+curl -H "X-Admin-Key: <key>" "https://<your-domain>/admin/cities?result=not_found"
+
+# pin a spelling to a city: overrides GeoNames, never overwritten by it
+curl -X POST -H "X-Admin-Key: <key>" -H "Content-Type: application/json" \
+  -d '{"alias": "ldh", "city": "Ludhiana", "state": "Punjab", "country": "India"}' \
+  https://<your-domain>/admin/cities
+
+# never map a spelling, and stop listing it
+curl -X POST -H "X-Admin-Key: <key>" -H "Content-Type: application/json" \
+  -d '{"alias": "near bus stand"}' https://<your-domain>/admin/cities/ignore
+
+# forget a cached answer (or an ignore) so the next lead asks GeoNames again
+curl -X DELETE -H "X-Admin-Key: <key>" https://<your-domain>/admin/cities/ldh
+
+# preview the daily email without sending or marking anything ("dry_run": false sends it now)
+curl -X POST -H "X-Admin-Key: <key>" -H "Content-Type: application/json" \
+  -d '{"dry_run": true}' https://<your-domain>/admin/cities/report
+```
+
+`GET /admin/cities` returns `{"counts": {"resolved": n, "ambiguous": n, "not_found": n, "ignored": n}, "total": n, "aliases": [...]}`. Each alias has `alias` (the cleaned spelling), `result`, `city`, `state`, `country`, `source` (`geonames` or `manual`), `hits`, `typed_example`, `last_seen_at`, the `suggested_*` fields and `reported_at`. A manual entry with an empty `state` sets only the city and country. `POST /admin/cities/report` with `"dry_run": false` sends the email at once and marks its new items as emailed, without affecting the daily schedule.
+
+### Deploying this change
+
+1. `git pull`
+2. `pip install -r requirements.txt` (adds `tzdata`, needed for time zones on Windows)
+3. Add the new `city_lookup` keys to `credentials.json`.
+4. Restart the service (e.g. `sudo systemctl restart fb-leads`).
+5. Check with `POST /admin/cities/report {"dry_run": true}`.
+
+Data from GeoNames is licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/); credit GeoNames wherever this data is shown to others.
