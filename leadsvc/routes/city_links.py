@@ -78,7 +78,7 @@ def _current(row):
     if row["result"] == cities.RESOLVED:
         return "mapped to " + city_report.place_text(row["city"], row["state"], row["country"]) + by_hand
     if row["result"] == cities.AMBIGUOUS:
-        return ("in more than one state: sent as " + city_report.place_text(row["city"], row["country"])
+        return ("in more than one state: sent as " + city_report.place_text(row["city"], '', row["country"])
                 + ", without a state" + by_hand)
     return "not matched: sent as typed" + by_hand
 

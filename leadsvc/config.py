@@ -38,9 +38,9 @@ AD_FIELDS = ["created_time", "ad_id", "ad_name", "adset_id", "adset_name",
 # Output name -> form question keys (matched case-insensitively, ignoring spaces/punctuation).
 # Override or extend with "payload.field_mapping" in credentials.json.
 DEFAULT_FIELD_MAPPING = {
-    "Name": ["full_name", "name", "your_name", "customer_name"],
-    "Phone": ["phone_number", "phone", "mobile", "mobile_number", "work_phone_number", "whatsapp_number"],
-    "Email": ["email", "email_address", "work_email"]
+    "Name": ["full_name", "name", "your_name", "customer_name", "fields[name][value]"],
+    "Phone": ["phone_number", "phone", "mobile", "mobile_number", "work_phone_number", "whatsapp_number","fields[mobile][value]"],
+    "Email": ["email", "email_address", "work_email","fields[email][value]"],
 }
 # Graph/webhook field -> output name. Order matters: the first three are sent right after the answers.
 DEFAULT_META_NAMES = {
@@ -53,8 +53,8 @@ PRIMARY_META = ("ad_name", "adset_name", "campaign_name")
 
 # Website form leads (POST /webhook/website-leads) are stored under this pseudo page id.
 WEBSITE_PAGE_ID = "website"
-WEBSITE_ID_KEYS = ("submission_id", "lead_id", "id")       # first one present = dedupe id
-WEBSITE_FORM_KEYS = ("form_name", "form_id", "form")       # first one present = "Form ID"
+WEBSITE_ID_KEYS = ("submission_id", "lead_id", "id","fields[submission_id][value]")       # first one present = dedupe id
+WEBSITE_FORM_KEYS = ("form_name", "form_id", "form","fields[form_name][value]")
 WEBSITE_META = ("form_id", "created_time", "platform", "page_id", "lead_source")
 WEBSITE_MAX_FIELDS = 100
 WEBSITE_MAX_VALUE = 5000
